@@ -305,8 +305,16 @@ int32_t libmpq__archive_open(mpq_archive_s **mpq_archive, const char *mpq_filena
 		archive_offset += 512;
 	}
 
+	/* the block size must fit in 32 bits and hash lookups need at least one hash table entry. */
+	if ((*mpq_archive)->mpq_header.block_size > 22 || (*mpq_archive)->mpq_header.hash_table_count == 0) {
+
+		/* no valid mpq archive. */
+		result = LIBMPQ_ERROR_FORMAT;
+		goto error;
+	}
+
 	/* store block size for later use. */
-	(*mpq_archive)->block_size = 512 << (*mpq_archive)->mpq_header.block_size;
+	(*mpq_archive)->block_size = (uint32_t)512 << (*mpq_archive)->mpq_header.block_size;
 
 	/* store archive offset and size for later use. */
 	(*mpq_archive)->archive_offset = archive_offset;
@@ -504,7 +512,7 @@ int32_t libmpq__archive_dup(mpq_archive_s *orig_archive, const char *mpq_filenam
 
 	memcpy((*mpq_archive)->mpq_block, orig_archive->mpq_block, header->block_table_count * sizeof(mpq_block_s));
 	memcpy((*mpq_archive)->mpq_block_ex, orig_archive->mpq_block_ex, header->block_table_count * sizeof(mpq_block_ex_s));
-	memcpy((*mpq_archive)->mpq_hash, orig_archive->mpq_hash, header->block_table_count * sizeof(mpq_hash_s));
+	memcpy((*mpq_archive)->mpq_hash, orig_archive->mpq_hash, header->hash_table_count * sizeof(mpq_hash_s));
 	memcpy((*mpq_archive)->mpq_map, orig_archive->mpq_map, header->block_table_count * sizeof(mpq_map_s));
 
 	return LIBMPQ_SUCCESS;
@@ -611,7 +619,7 @@ int32_t libmpq__archive_files(mpq_archive_s *mpq_archive, uint32_t *files) {
 }
 
 #define CHECK_FILE_NUM(file_number, mpq_archive) \
-	if (file_number < 0 || file_number > mpq_archive->files - 1) { \
+	if (file_number >= mpq_archive->files) { \
 		return LIBMPQ_ERROR_EXIST; \
 	}
 
@@ -737,8 +745,11 @@ int32_t libmpq__file_number_from_hash(mpq_archive_s *mpq_archive, uint32_t hash1
 	 */
 	for (uint32_t i = hash1; mpq_archive->mpq_hash[i].block_table_index != LIBMPQ_HASH_FREE; i = (i + 1) & (ht_count - 1)) {
 
-		/* if the other two hashes match, we found our file number. */
-		if (mpq_archive->mpq_hash[i].block_table_index != LIBMPQ_HASH_DELETED &&
+		/* if the other two hashes match, we found our file number.
+		 * the index comes from the archive, so entries pointing outside of
+		 * the block table (this includes LIBMPQ_HASH_DELETED) are skipped.
+		 */
+		if (mpq_archive->mpq_hash[i].block_table_index < mpq_archive->mpq_header.block_table_count &&
 			mpq_archive->mpq_hash[i].hash_a == hash2 &&
 		    mpq_archive->mpq_hash[i].hash_b == hash3) {
 
@@ -1087,8 +1098,13 @@ int32_t libmpq__block_open_offset_with_filename_s(mpq_archive_s *mpq_archive, ui
 error:
 
 	/* free packed block offset table and file pointer. */
-	free(mpq_archive->mpq_file[file_number]->packed_offset);
-	free(mpq_archive->mpq_file[file_number]);
+	if (mpq_archive->mpq_file[file_number] != NULL) {
+		free(mpq_archive->mpq_file[file_number]->packed_offset);
+		free(mpq_archive->mpq_file[file_number]);
+
+		/* mark it as unopened, otherwise the next open would use the freed memory. */
+		mpq_archive->mpq_file[file_number] = NULL;
+	}
 
 	/* return error constant. */
 	return result;
@@ -1253,8 +1269,13 @@ int32_t libmpq__block_open_offset(mpq_archive_s *mpq_archive, uint32_t file_numb
 error:
 
 	/* free packed block offset table and file pointer. */
-	free(mpq_archive->mpq_file[file_number]->packed_offset);
-	free(mpq_archive->mpq_file[file_number]);
+	if (mpq_archive->mpq_file[file_number] != NULL) {
+		free(mpq_archive->mpq_file[file_number]->packed_offset);
+		free(mpq_archive->mpq_file[file_number]);
+
+		/* mark it as unopened, otherwise the next open would use the freed memory. */
+		mpq_archive->mpq_file[file_number] = NULL;
+	}
 
 	/* return error constant. */
 	return result;
